@@ -624,13 +624,18 @@
         "section": "layout"
       },
       {
+        "name": "The Forty-Eight Rule",
+        "body": "Every tap target is at least 48 × 48 px, the size Android asks for, and the same rule holds in MC Bank and Gym Tracker. Icon buttons are drawn at 48px. Controls drawn smaller (44px secondary and segment buttons, 36px small pills, the 51 × 31 switch) keep their look and carry an invisible hit area, centred on them, of at least 48px each way. Wrapped rows of small pills sit 12px apart so neighbouring hit areas meet without overlapping.",
+        "section": "layout"
+      },
+      {
         "name": "The Flat Dark Rule",
         "body": "In dark, separate surfaces by graphite step, never by shadow or border. Shadows exist for the sheet and small controls only.",
         "section": "elevation"
       },
       {
         "name": "The Pill For Small Rule",
-        "body": "Small buttons (36px), icon buttons (44px) and switches are full pills; full-width actions are rounded rectangles. Don't make a big button a pill or a small one a rectangle.",
+        "body": "Small buttons (36px), icon buttons (48px) and switches are full pills; full-width actions are rounded rectangles. Don't make a big button a pill or a small one a rectangle.",
         "section": "shapes"
       }
     ],
