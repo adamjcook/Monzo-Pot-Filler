@@ -335,9 +335,31 @@ button:disabled {
 }
 
 .btn-icon {
-  width: 44px;
+  width: 48px;
+  min-height: 48px;
   padding: 0;
   border-radius: 999px;
+}
+
+/* ---- tap targets -------------------------------------------------------------
+   Every tap target is at least 48 × 48 px, the size Android asks for. The
+   rule is shared with MC Bank and Gym Tracker. Controls drawn smaller than
+   that (secondary buttons, small pills, segments, the switch, text links)
+   keep their look and carry an invisible hit area, centred on them, that is
+   at least 48 px each way. :where() keeps this at zero specificity, so any
+   element's own position wins. */
+:where(button, .btn, [role='button']) {
+  position: relative;
+}
+
+:where(button, .btn, [role='button'])::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(100%, 48px);
+  height: max(100%, 48px);
+  transform: translate(-50%, -50%);
 }
 
 .btn-link {
@@ -356,7 +378,8 @@ button:disabled {
 .btn-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  /* 12px between wrapped rows: 36px pills on a 48px pitch, so their hit areas meet without overlapping */
+  gap: 12px 8px;
 }
 
 /* ---- segmented control ----------------------------------------------------------- */
@@ -1147,13 +1170,6 @@ button:disabled {
 }
 
 /* on/off switch (button role="switch") */
-/* the touch target reaches 44px tall without changing the drawn size */
-.switch::before,
-.btn-sm::before {
-  content: '';
-  position: absolute;
-  inset: -6px -4px;
-}
 
 .switch {
   position: relative;
