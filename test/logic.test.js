@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ApiError, dedupeId, fillPots, formatGBP, jointPlan, pickRandom, plainAmount, shortfall, summarise, sweepLeftover, visiblePots,
+  ApiError, dedupeId, fillPots, formatGBP, jointPlan, plainAmount, shortfall, spreadPlan, summarise, visiblePots,
 } from "../public/logic.js";
 import { mockApi } from "../public/mock.js";
 
@@ -257,66 +257,51 @@ test("suggestCut leaves out the fewest pots that close the gap, locked first", a
   assert.deepEqual(suggestCut(pots, 0).pots, []);
 });
 
-/** A minimal in-memory API for the leftover sweep. @param {number} balance @param {any[]} pots */
-function sweepApi(balance, pots) {
-  const db = { balance, pots: pots.map((p) => ({ ...p })), deposits: /** @type {any[]} */ ([]) };
-  return {
-    db,
-    async balance() { return { balance: db.balance }; },
-    async pots() { return db.pots.map((p) => ({ ...p })); },
-    async deposit(/** @type {string} */ potId, /** @type {string} */ _src, /** @type {number} */ amount, /** @type {string} */ dedupe) {
-      if (db.deposits.some((d) => d.dedupe === dedupe)) return { ...db.pots.find((p) => p.id === potId) };
-      const p = db.pots.find((x) => x.id === potId);
-      if (p.locked) throw new ApiError(400, "bad_request.pot_locked");
-      if (amount > db.balance) throw new ApiError(400, "insufficient_funds");
-      db.balance -= amount; p.balance += amount; db.deposits.push({ potId, amount, dedupe });
-      return { ...p };
-    },
-  };
-}
+/** @param {string} id @param {number} shortfall @param {boolean} [locked] */
+const cand = (id, shortfall, locked = false) => ({ pot: { id, name: id, balance: 0, goal_amount: shortfall, locked }, shortfall });
 
-test("leftover goes into the chosen pot and the account ends at £0.00", async () => {
-  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 3890, goal_amount: 3890 }]);
-  const { result, error } = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
-  assert.equal(error, null);
-  assert.equal(result?.outcome, "filled");
-  assert.equal(result?.amount, 312);
-  assert.equal(api.db.balance, 0);
-  assert.equal(api.db.pots[0].balance, 4202);
+test("spreadPlan fills what it can, puts the rest in one unfilled pot and never passes a goal", () => {
+  const pots = [cand("big", 900), cand("small", 100), cand("mid", 400), cand("locked", 50, true)];
+  for (let money = 0; money <= 1500; money += 7) {
+    for (const rand of [() => 0, () => 0.5, () => 0.999]) {
+      const { items, amount } = spreadPlan(pots, money, { rand });
+      assert.equal(amount, Math.min(money, 1450)); // uses everything until every pot is full
+      assert.ok(items.every((x) => x.amount > 0 && x.amount <= (x.pot.goal_amount ?? 0)));
+      assert.ok(items.filter((x) => x.partial).length <= 1);
+      assert.equal(new Set(items.map((x) => x.pot.id)).size, items.length);
+    }
+  }
+  const s = spreadPlan(pots, 250, { rand: () => 0.999 });
+  assert.deepEqual(s.items.map((x) => [x.pot.id, x.amount, x.partial]), [["small", 100, false], ["big", 150, true]]);
+  assert.equal(spreadPlan(pots, 250, { prefer: "mid", rand: () => 0.999 }).items[1].pot.id, "mid");
 });
 
-test("leftover never moves more than was confirmed, and nothing when the account is empty", async () => {
-  const api = sweepApi(5000, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
-  const { result } = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
-  assert.equal(result?.amount, 312);
-  assert.equal(api.db.balance, 4688);
-  const empty = sweepApi(0, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
-  const none = await sweepLeftover({ api: /** @type {any} */ (empty), accountId: "j", potId: "a", upTo: 312, dryRun: false });
-  assert.equal(none.result, null);
-  assert.equal(empty.db.deposits.length, 0);
+test("two paydays: the first empties joint, the second tops every pot up to exactly its goal", async () => {
+  const api = mockApi();
+  const joint = "acc_mock_joint";
+  const short = async () => summarise(visiblePots(await api.pots(joint)).filter((p) => !p.locked), new Set());
+  const first = await short();
+  const plan = spreadPlan(first.toFill, (await api.balance(joint)).balance);
+  const one = await fillPots({ api, accountId: joint, dryRun: false, pots: plan.items.map((x) => ({ id: x.pot.id, name: x.pot.name, upTo: x.amount })) });
+  assert.equal(one.stoppedBy, null);
+  assert.equal((await api.balance(joint)).balance, 0);
+  assert.equal(one.results.filter((r) => r.partial).length, 1);
+
+  const rest = await short();
+  assert.equal(rest.total, first.total - plan.amount);
+  api.simulateTransferToJoint(rest.total);
+  await fillPots({ api, accountId: joint, dryRun: false, pots: rest.toFill.map((r) => ({ id: r.pot.id, name: r.pot.name })) });
+  assert.equal((await short()).total, 0);
+  assert.equal((await api.balance(joint)).balance, 0);
+  for (const p of visiblePots(await api.pots(joint))) if (!p.locked) assert.equal(p.balance, p.goal_amount);
 });
 
-test("leftover in practice moves nothing; a refused pot is reported, not thrown", async () => {
-  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }, { id: "b", name: "Cleaner", balance: 0, goal_amount: 100, locked: true }]);
-  const dry = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: true });
-  assert.equal(dry.result?.outcome, "would_fill");
-  assert.equal(api.db.deposits.length, 0);
-  const locked = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "b", upTo: 312, dryRun: false });
-  assert.equal(locked.result?.outcome, "failed");
-  assert.equal(api.db.balance, 312);
-});
-
-test("a repeated leftover sweep from the same state can't move the money twice", async () => {
-  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
-  const once = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
-  const again = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
-  assert.equal(once.result?.outcome, "filled");
-  assert.equal(again.result, null); // the balance is already £0.00
-  assert.equal(api.db.deposits.length, 1);
-});
-
-test("pickRandom picks from the list and returns null for none", () => {
-  assert.equal(pickRandom([1, 2, 3], () => 0), 1);
-  assert.equal(pickRandom([1, 2, 3], () => 0.999), 3);
-  assert.equal(pickRandom([]), null);
+test("a capped fill moves no more than the pot needs or the account holds", async () => {
+  const api = mockApi();
+  const { results } = await fillPots({ api, accountId: "acc_mock_joint", dryRun: false, pots: [
+    { id: "pot_mock_tv", name: "TV licence", upTo: 9_999 },
+    { id: "pot_mock_mortgage", name: "Mortgage", upTo: 50_000 },
+    { id: "pot_mock_council", name: "Council tax", upTo: 100 },
+  ] });
+  assert.deepEqual(results.map((r) => [r.outcome, r.amount]), [["filled", 475], ["filled", 12_075], ["skipped", 0]]);
 });

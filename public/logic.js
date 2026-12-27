@@ -17,7 +17,7 @@
  * }} Api
  * @typedef {"filled" | "would_fill" | "skipped" | "failed" | "not_attempted"} Outcome
  * @typedef {{ potId: string, name: string, outcome: Outcome, amount: number,
- *   before?: number, after?: number, message: string, code?: string, leftover?: boolean }} Result
+ *   before?: number, after?: number, message: string, code?: string, partial?: boolean }} Result
  */
 
 export class ApiError extends Error {
@@ -148,11 +148,13 @@ export function describeError(err) {
  * Fill pots one at a time. For each pot it re-reads the pot list, recalculates the
  * shortfall from the fresh balance and deposits exactly that (if above 0). Stops on the
  * first error that isn't specific to one pot. Never withdraws.
+ * A pot with `upTo` (from spreadPlan) gets at most that, and never more than its shortfall
+ * or than the account still holds.
  *
  * @param {{
  *   api: Api,
  *   accountId: string,
- *   pots: { id: string, name: string }[],
+ *   pots: { id: string, name: string, upTo?: number }[],
  *   dryRun: boolean,
  *   day?: string,
  *   onProgress?: (results: Result[]) => void,
@@ -174,7 +176,7 @@ export async function fillPots({ api, accountId, pots, dryRun, day = today(), on
     return { results, stoppedBy: err };
   }
 
-  for (const r of results) {
+  for (const [i, r] of results.entries()) {
     if (stoppedBy) {
       r.message = "Not tried: stopped after an earlier error";
       continue;
@@ -191,19 +193,27 @@ export async function fillPots({ api, accountId, pots, dryRun, day = today(), on
         Object.assign(r, { outcome: "skipped", message: "Pot no longer has a goal" });
         continue;
       }
-      const amount = shortfall(fresh);
-      if (amount <= 0) {
+      const need = shortfall(fresh);
+      if (need <= 0) {
         Object.assign(r, { outcome: "skipped", message: "Already full", after: fresh.balance });
         continue;
       }
+      const { upTo } = pots[i];
+      const amount = upTo === undefined ? need : Math.min(need, upTo, Math.max(0, available));
+      if (amount <= 0) {
+        Object.assign(r, { outcome: "skipped", message: "No money left in the account", after: fresh.balance });
+        continue;
+      }
+      const partial = amount < need;
+      const partMessage = partial ? `Part-filled, ${formatGBP(need - amount)} still to go` : "";
       r.amount = amount;
       if (dryRun) {
         // Practice never stops for money: it shows the whole plan and marks what can't be covered yet.
         const covered = amount <= available;
         const message = fresh.locked
           ? "Locked in Monzo: may be refused"
-          : covered ? "" : "Needs money moved in first";
-        Object.assign(r, { outcome: "would_fill", after: fresh.balance + amount, message, code: fresh.locked ? "locked" : undefined });
+          : covered ? partMessage : "Needs money moved in first";
+        Object.assign(r, { outcome: "would_fill", after: fresh.balance + amount, message, partial, code: fresh.locked ? "locked" : undefined });
         available -= amount;
         continue;
       }
@@ -214,7 +224,7 @@ export async function fillPots({ api, accountId, pots, dryRun, day = today(), on
       const updated = await api.deposit(fresh.id, accountId, amount, id);
       available -= amount;
       const after = updated && typeof updated.balance === "number" ? updated.balance : fresh.balance + amount;
-      Object.assign(r, { outcome: "filled", after, message: "" });
+      Object.assign(r, { outcome: "filled", after, partial, message: partMessage });
     } catch (err) {
       r.outcome = "failed";
       r.message = describeError(err);
@@ -228,51 +238,35 @@ export async function fillPots({ api, accountId, pots, dryRun, day = today(), on
 }
 
 /**
- * After every selected pot is full, put what is left in the account into one pot, so
- * the account ends at £0.00. Reads the balance and the pot fresh, and never moves more
- * than `upTo` (the amount the owner confirmed): if more has arrived since, it stays put.
- * In practice it reports what it would move and moves nothing.
- *
- * @param {{
- *   api: Api,
- *   accountId: string,
- *   potId: string,
- *   name?: string,
- *   upTo: number,
- *   dryRun: boolean,
- *   day?: string,
- * }} opts
- * @returns {Promise<{ result: Result | null, error: unknown }>} result is null when nothing is left
+ * How to use up an account that can't cover all its pots: fill as many as possible to
+ * their goal, smallest first, then put what's left (too little to fill any other) into
+ * one of the rest, picked at random. Never plans a pot past its goal. Pots Monzo shows
+ * as locked come last, because they may be refused.
+ * @param {{ pot: Pot, shortfall: number }[]} candidates selected pots that still need money
+ * @param {number} available
+ * @param {{ prefer?: string, rand?: () => number }} [opt] prefer: keep an earlier random pick if it still applies
+ * @returns {{ items: { pot: Pot, amount: number, partial: boolean }[], amount: number }}
  */
-export async function sweepLeftover({ api, accountId, potId, name = "", upTo, dryRun, day = today() }) {
-  /** @type {Result} */
-  const r = { potId, name, outcome: "not_attempted", amount: 0, message: "Left over", leftover: true };
-  try {
-    const left = dryRun ? upTo : Math.min(upTo, (await api.balance(accountId)).balance);
-    if (left <= 0) return { result: null, error: null };
-    const fresh = (await api.pots(accountId)).find((p) => p.id === potId);
-    if (!fresh || fresh.deleted) {
-      return { result: { ...r, outcome: "skipped", message: "Leftover not moved: this pot no longer exists" }, error: null };
+export function spreadPlan(candidates, available, { prefer = "", rand = Math.random } = {}) {
+  /** @type {{ pot: Pot, amount: number, partial: boolean }[]} */
+  const items = [];
+  let left = Math.max(0, available);
+  for (const locked of [false, true]) {
+    const pool = candidates
+      .filter((c) => c.shortfall > 0 && Boolean(c.pot.locked) === locked)
+      .sort((a, b) => a.shortfall - b.shortfall);
+    while (pool.length && pool[0].shortfall <= left) {
+      const c = /** @type {{ pot: Pot, shortfall: number }} */ (pool.shift());
+      items.push({ pot: c.pot, amount: c.shortfall, partial: false });
+      left -= c.shortfall;
     }
-    r.name = fresh.name;
-    r.before = fresh.balance;
-    r.amount = left;
-    if (dryRun) return { result: { ...r, outcome: "would_fill", after: fresh.balance + left }, error: null };
-    const id = await dedupeId(fresh.id, fresh.balance, left, `${day}:leftover`);
-    const updated = await api.deposit(fresh.id, accountId, left, id);
-    const after = updated && typeof updated.balance === "number" ? updated.balance : fresh.balance + left;
-    return { result: { ...r, outcome: "filled", after }, error: null };
-  } catch (err) {
-    return {
-      result: { ...r, outcome: "failed", message: `Leftover not moved: ${describeError(err)}`, code: err instanceof ApiError ? err.code : undefined },
-      error: err,
-    };
+    if (left > 0 && pool.length) {
+      const c = pool.find((x) => x.pot.id === prefer) ?? pool[Math.floor(rand() * pool.length)];
+      items.push({ pot: c.pot, amount: left, partial: true });
+      left = 0;
+    }
   }
-}
-
-/** One pot at random, for the leftover. @template T @param {T[]} pots @param {() => number} [rand] */
-export function pickRandom(pots, rand = Math.random) {
-  return pots.length ? pots[Math.floor(rand() * pots.length) % pots.length] : null;
+  return { items, amount: items.reduce((n, x) => n + x.amount, 0) };
 }
 
 /**
