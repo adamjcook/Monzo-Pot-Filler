@@ -289,6 +289,8 @@ Rhythm: groups are 30px apart; a grey group label sits 8px above its card; cards
 
 **The Thumb Reach Rule.** The account's one action is a full-width 54px button inside its summary card, directly under the figure it acts on, not at the top of the screen.
 
+**The Forty-Eight Rule.** Every tap target is at least 48 × 48 px, the size Android asks for, and the same rule holds in MC Bank and Gym Tracker. Icon buttons are drawn at 48px. Controls drawn smaller (44px secondary and segment buttons, 36px small pills, the 51 × 31 switch) keep their look and carry an invisible hit area, centred on them, of at least 48px each way (`:where(button, .btn, [role='button'])::before` in `styles.css`). Wrapped rows of small pills sit 12px apart so neighbouring hit areas meet without overlapping.
+
 ## Elevation & Depth
 
 Flat by default. In dark, depth is tonal: page, surface, raised and high are four graphite steps and cards carry no shadow. In light, cards take a barely-there ambient shadow so white cards lift off the pale sage ground. The only real elevation is the confirm sheet, which rises from the bottom over a 55% black backdrop. The selected segment in light and the switch knob carry small functional shadows.
@@ -306,7 +308,7 @@ Flat by default. In dark, depth is tonal: page, surface, raised and high are fou
 
 Soft, generous corners in a clear ladder: 20px cards and lists, 16px big buttons, 14px standard buttons, 12px segmented track with 9px segments, 6px chips, 2px progress bars, a 24px top-only radius on the bottom sheet, and full pills for small buttons, icon buttons and switches. Borders are not used for containment; the only lines are 1px hairline separators between rows (inset 16px from the left in the pot list) and above problem and results sections.
 
-**The Pill For Small Rule.** Small buttons (36px), icon buttons (44px) and switches are full pills; full-width actions are rounded rectangles. Don't make a big button a pill or a small one a rectangle.
+**The Pill For Small Rule.** Small buttons (36px), icon buttons (48px) and switches are full pills; full-width actions are rounded rectangles. Don't make a big button a pill or a small one a rectangle.
 
 ## Components
 
@@ -322,7 +324,7 @@ Every component is MC Bank's form, used for Pot Filler's job.
 - **Press / Focus:** press scales to 0.98 and steps the fill up one graphite level in 120ms; primary fades to 85%. Focus is a 2px green-ink ring at 70%, offset 2px. Disabled non-primary buttons drop to 40% opacity.
 
 ### Practice | Live segmented control
-A raised graphite track (3px inset, 12px) holding two 40px segments. Practice selected reads neutral (graphite high in dark, white with a small shadow in light); **Live selected wears icon green with white text**. Under it, a one-line meaning in footnote grey; in Live it turns to primary text at 550 with a green shield icon. The same control, without the Live variant, is the Dark | Light | System choice in the appearance card.
+A raised graphite track (3px inset, 12px) holding two 44px segments (48px to the touch). Practice selected reads neutral (graphite high in dark, white with a small shadow in light); **Live selected wears icon green with white text**. Under it, a one-line meaning in footnote grey; in Live it turns to primary text at 550 with a green shield icon. The same control, without the Live variant, is the Dark | Light | System choice in the appearance card.
 
 ### Group label
 Small grey label (13px, 550) on the left, the account's available balance or total on the right, 4px inset to align with card content. A `group-footer` line in faint 13px text may follow the card.
