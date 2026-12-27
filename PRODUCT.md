@@ -60,7 +60,7 @@ It reads each pot's goal live from Monzo, so it never drifts from bill prices th
 
 - A **sibling app in the MC Bank family**. It is styled the same way as MC Bank (the FinPair project, whose look is defined in that repo's `src/style.css`) and has its own name, Pot Filler, inside that family. Binding: match MC Bank's look rather than inventing a separate one.
 - Voice: **MC Bank's warm voice**. Plain British English, personal and encouraging. It celebrates "all pots full", and it never preaches or shames about money.
-- Icon: the current icon is a placeholder pot with a down arrow. A family icon, related to MC Bank's MC monogram, is still to be decided.
+- Icon: an open pot, part full of teal, with an arrow dropping in, inside the family ring (`public/icon.svg`). All three family icons share the green `#2f5e48`, the same solid white ring (radius 172, 11 wide on a 512 grid) and artwork drawn in 16-wide lines, the weight of MC Bank's letters. When the icon changes, re-render the PNGs and raise `?v=` on the icons in `manifest.webmanifest`: Chrome only updates an installed icon when its URL changes.
 
 ## Evidence on Hand
 
