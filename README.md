@@ -5,7 +5,8 @@ A small personal tool that tops every Monzo bill pot up to its goal, for a perso
 - Shows each pot's balance, goal and shortfall, grouped into **Personal** and **Joint**.
 - **Fill personal pots** deposits each pot's shortfall from the personal account, after you confirm the total.
 - **Joint:** if the joint balance doesn't cover the joint shortfall, it tells you exactly how much to move to joint first. The API can't move money between accounts, so you do that in the Monzo app and then tap Refresh. After that it fills the joint pots from the joint balance.
-- It never withdraws. Pots at or above their goal, pots without a goal and deleted pots are never touched. Running it again only fills what's still short.
+- It never withdraws. Filling skips pots at or above their goal, and pots without a goal and deleted pots are never touched. Running it again only fills what's still short.
+- Once every joint pot is filled, anything left in the joint account goes into one of its pots, picked at random, so joint ends at £0.00. The confirm sheet names the pot and the amount. **Empty joint after filling** turns this off.
 
 ## Stack
 
