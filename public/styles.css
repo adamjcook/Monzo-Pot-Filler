@@ -115,7 +115,6 @@ html {
 }
 
 body {
-  min-height: 100dvh;
   caret-color: var(--brand-fg);
   background: var(--bg);
   color: var(--text);
@@ -1353,8 +1352,18 @@ button:disabled {
 
 /* ---- sign-in / approve -------------------------------------------------------------------- */
 
+/* The space above gives way on shorter screens, and little is left below the last line:
+   otherwise everything looks like it fits, yet the blank foot of the page still scrolls. */
 .welcome {
-  padding: 56px 0 28px;
+  padding: clamp(12px, calc(100dvh - 800px), 56px) 0 24px;
+}
+
+#app:has(> .welcome) {
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+}
+
+#app:has(> .welcome) .appearance {
+  margin-top: 24px;
 }
 
 .welcome .logo {
