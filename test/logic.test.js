@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ApiError, dedupeId, fillPots, formatGBP, jointPlan, plainAmount, shortfall, summarise, visiblePots,
+  ApiError, dedupeId, fillPots, formatGBP, jointPlan, pickRandom, plainAmount, shortfall, summarise, sweepLeftover, visiblePots,
 } from "../public/logic.js";
 import { mockApi } from "../public/mock.js";
 
@@ -255,4 +255,68 @@ test("suggestCut leaves out the fewest pots that close the gap, locked first", a
   cut = suggestCut([p("x", 1000), p("y", 900), p("z", 500)], 1800);
   assert.deepEqual(cut.pots.map((x) => x.id), ["x", "y"]);
   assert.deepEqual(suggestCut(pots, 0).pots, []);
+});
+
+/** A minimal in-memory API for the leftover sweep. @param {number} balance @param {any[]} pots */
+function sweepApi(balance, pots) {
+  const db = { balance, pots: pots.map((p) => ({ ...p })), deposits: /** @type {any[]} */ ([]) };
+  return {
+    db,
+    async balance() { return { balance: db.balance }; },
+    async pots() { return db.pots.map((p) => ({ ...p })); },
+    async deposit(/** @type {string} */ potId, /** @type {string} */ _src, /** @type {number} */ amount, /** @type {string} */ dedupe) {
+      if (db.deposits.some((d) => d.dedupe === dedupe)) return { ...db.pots.find((p) => p.id === potId) };
+      const p = db.pots.find((x) => x.id === potId);
+      if (p.locked) throw new ApiError(400, "bad_request.pot_locked");
+      if (amount > db.balance) throw new ApiError(400, "insufficient_funds");
+      db.balance -= amount; p.balance += amount; db.deposits.push({ potId, amount, dedupe });
+      return { ...p };
+    },
+  };
+}
+
+test("leftover goes into the chosen pot and the account ends at £0.00", async () => {
+  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 3890, goal_amount: 3890 }]);
+  const { result, error } = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
+  assert.equal(error, null);
+  assert.equal(result?.outcome, "filled");
+  assert.equal(result?.amount, 312);
+  assert.equal(api.db.balance, 0);
+  assert.equal(api.db.pots[0].balance, 4202);
+});
+
+test("leftover never moves more than was confirmed, and nothing when the account is empty", async () => {
+  const api = sweepApi(5000, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
+  const { result } = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
+  assert.equal(result?.amount, 312);
+  assert.equal(api.db.balance, 4688);
+  const empty = sweepApi(0, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
+  const none = await sweepLeftover({ api: /** @type {any} */ (empty), accountId: "j", potId: "a", upTo: 312, dryRun: false });
+  assert.equal(none.result, null);
+  assert.equal(empty.db.deposits.length, 0);
+});
+
+test("leftover in practice moves nothing; a refused pot is reported, not thrown", async () => {
+  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }, { id: "b", name: "Cleaner", balance: 0, goal_amount: 100, locked: true }]);
+  const dry = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: true });
+  assert.equal(dry.result?.outcome, "would_fill");
+  assert.equal(api.db.deposits.length, 0);
+  const locked = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "b", upTo: 312, dryRun: false });
+  assert.equal(locked.result?.outcome, "failed");
+  assert.equal(api.db.balance, 312);
+});
+
+test("a repeated leftover sweep from the same state can't move the money twice", async () => {
+  const api = sweepApi(312, [{ id: "a", name: "Water", balance: 0, goal_amount: 100 }]);
+  const once = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
+  const again = await sweepLeftover({ api: /** @type {any} */ (api), accountId: "j", potId: "a", upTo: 312, dryRun: false, day: "2026-12-27" });
+  assert.equal(once.result?.outcome, "filled");
+  assert.equal(again.result, null); // the balance is already £0.00
+  assert.equal(api.db.deposits.length, 1);
+});
+
+test("pickRandom picks from the list and returns null for none", () => {
+  assert.equal(pickRandom([1, 2, 3], () => 0), 1);
+  assert.equal(pickRandom([1, 2, 3], () => 0.999), 3);
+  assert.equal(pickRandom([]), null);
 });

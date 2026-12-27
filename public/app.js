@@ -6,9 +6,11 @@ import {
   formatGBP,
   isAuthError,
   jointPlan,
+  pickRandom,
   plainAmount,
   suggestCut,
   summarise,
+  sweepLeftover,
   today,
   visiblePots,
 } from "./logic.js";
@@ -60,6 +62,8 @@ function loadExcluded() {
   }
 }
 
+/** "0" when leftover joint money should stay in the account. */
+const SWEEP_KEY = "pf.sweepJoint";
 const LEFT_KEY = "pf.left.v1";
 const thisMonth = () => today().slice(0, 7);
 
@@ -108,6 +112,7 @@ function saveRecord() {
   session.set(RUNS_KEY, JSON.stringify({
     amount: S.filledThisSession.amount,
     pots: S.filledThisSession.pots,
+    swept: S.filledThisSession.swept,
     runs: { personal: live(S.runs.personal), joint: live(S.runs.joint) },
   }));
 }
@@ -163,7 +168,11 @@ const S = {
   /** Full pots are tucked away unless opened. @type {Record<Kind, boolean>} */
   showFull: { personal: false, joint: false },
   /** Real deposits made this session, for the "Bills paid" close. */
-  filledThisSession: { amount: 0, pots: 0 },
+  filledThisSession: { amount: 0, pots: 0, swept: /** @type {{ name: string, amount: number }[]} */ ([]) },
+  /** Joint only: once its pots are full, what's left goes into one of them. */
+  sweep: local.get(SWEEP_KEY) !== "0",
+  /** The pot picked for the leftover, kept so Practice, the confirm sheet and the run agree. */
+  sweepPotId: "",
   /** Successful result rows are folded behind "Show N". @type {Record<Kind, boolean>} */
   showResults: { personal: false, joint: false },
   /** "Bills paid" has been brought into view once. */
@@ -258,14 +267,15 @@ async function runFill(kind) {
   const { toFill, total } = summarise(group.pots, S.excluded);
   if (!toFill.length) return;
   const dryRun = S.dryRun;
+  const extra = leftoverPlan(kind);
   if (!dryRun) {
-    const ok = await confirmFill(kind, toFill.map((r) => ({ name: r.pot.name, amount: r.shortfall })), total, switchedOff(group));
+    const ok = await confirmFill(kind, toFill.map((r) => ({ name: r.pot.name, amount: r.shortfall })), total, switchedOff(group), extra);
     if (!ok) return;
   }
 
   // A live retry keeps what earlier runs this payday already put in.
   const earlier = !dryRun && S.runs[kind] && !S.runs[kind]?.dryRun
-    ? /** @type {Run} */ (S.runs[kind]).results.filter((r) => r.outcome === "filled" && !toFill.some((t) => t.pot.id === r.potId))
+    ? /** @type {Run} */ (S.runs[kind]).results.filter((r) => r.outcome === "filled" && (r.leftover || !toFill.some((t) => t.pot.id === r.potId)))
     : [];
   /** @type {Run} */
   const run = { results: [], dryRun, running: true, stopped: "" };
@@ -274,7 +284,7 @@ async function runFill(kind) {
   S.showResults[kind] = false;
   announce(dryRun ? "Checking pots…" : "Filling pots…");
   render();
-  const { results, stoppedBy } = await fillPots({
+  let { results, stoppedBy } = await fillPots({
     api,
     accountId: group.account.id,
     pots: toFill.map((r) => ({ id: r.pot.id, name: r.pot.name })),
@@ -285,6 +295,12 @@ async function runFill(kind) {
       render();
     },
   });
+  // Only after a clean run: if a pot failed, its money stays put for the retry.
+  if (extra && !stoppedBy && !results.some((r) => r.outcome === "failed")) {
+    const swept = await sweepLeftover({ api, accountId: group.account.id, potId: extra.pot.id, name: extra.pot.name, upTo: extra.amount, dryRun });
+    if (swept.result) results = [...results, swept.result];
+    if (isAuthError(swept.error)) stoppedBy = swept.error;
+  }
   run.results = [...earlier, ...results];
   run.running = false;
   run.stopped = stoppedBy ? describeError(stoppedBy) : "";
@@ -300,7 +316,8 @@ async function runFill(kind) {
   render();
   if (!dryRun) {
     for (const r of results) {
-      if (r.outcome === "filled") {
+      if (r.outcome === "filled" && r.leftover) recordSweep(r);
+      else if (r.outcome === "filled") {
         S.filledThisSession.amount += r.amount;
         S.filledThisSession.pots += 1;
         S.paydayDismissed = false;
@@ -309,6 +326,59 @@ async function runFill(kind) {
     saveRecord();
     await load();
   }
+}
+
+/**
+ * What a joint fill would leave behind, and the pot it would go into. Joint only: the
+ * personal account is for spending, so it is never emptied. Locked and switched-off pots
+ * are never picked.
+ * @param {Kind} kind @returns {{ pot: Pot, amount: number } | null}
+ */
+function leftoverPlan(kind) {
+  const group = S.groups.joint;
+  if (kind !== "joint" || !S.sweep || !group) return null;
+  const amount = group.balance - summarise(group.pots, S.excluded).total;
+  if (amount <= 0) return null;
+  const able = group.pots.filter((p) => !p.locked && !S.excluded.has(p.id));
+  const pot = able.find((p) => p.id === S.sweepPotId) ?? pickRandom(able);
+  if (!pot) return null;
+  S.sweepPotId = pot.id;
+  return { pot, amount };
+}
+
+/** @param {Result} r */
+function recordSweep(r) {
+  S.filledThisSession.swept.push({ name: r.name, amount: r.amount });
+  S.sweepPotId = ""; // a fresh pick next time
+}
+
+/** Joint's pots are already full but money is left: move just that, after confirming. */
+async function sweepNow() {
+  const group = S.groups.joint;
+  const extra = leftoverPlan("joint");
+  if (!group || !extra || busy() || S.refreshing || S.dryRun) return;
+  if (!(await confirmFill("joint", [], 0, [], extra))) return;
+  const before = S.runs.joint && !S.runs.joint.dryRun ? S.runs.joint.results.filter((r) => r.outcome === "filled") : [];
+  /** @type {Run} */
+  const run = { results: before, dryRun: false, running: true, stopped: "" };
+  S.runs.joint = run;
+  render();
+  const { result, error } = await sweepLeftover({
+    api, accountId: group.account.id, potId: extra.pot.id, name: extra.pot.name, upTo: extra.amount, dryRun: false,
+  });
+  run.running = false;
+  if (result) run.results = [...before, result];
+  if (isAuthError(error)) {
+    signOutLocal("Your Monzo session ended before the leftover money moved. Connect again to carry on.");
+    render();
+    return;
+  }
+  if (result?.outcome === "filled") {
+    recordSweep(result);
+    announce(`${formatGBP(result.amount)} left over went into ${result.name}.`);
+  } else if (result) announce(result.message);
+  saveRecord();
+  await load();
 }
 
 /** Pots switched off that would otherwise need money. @param {Group} group */
@@ -659,8 +729,10 @@ function viewPaydayDone() {
           off.length
             ? `Every pot you selected is at its goal. Not filling: ${off.map((p) => p.name).join(", ")}.`
             : "Every bill pot is at its goal, so the bills are covered for the month. Nicely done."),
+        sweptLine(),
         jointOff.length > 0 && jointLeft > 0 &&
-          h("p", null, h("span", { class: "num" }, formatGBP(jointLeft)), ` is still in joint for ${jointOff.map((p) => p.name).join(", ")}.`),
+          h("p", null, h("span", { class: "num" }, formatGBP(jointLeft)), " is still in joint."),
+        leftoverOffer(),
       ),
       h("div", { class: "payday-actions" },
         IS_ANDROID
@@ -685,7 +757,9 @@ function paydayDone() {
         ? `Every pot you selected is at its goal. Not filling: ${off.map((p) => p.name).join(", ")}.`
         : "Every bill pot is at its goal, so the bills are covered for the month."),
     jointOff.length > 0 && jointLeft > 0 &&
-      h("p", null, h("span", { class: "num" }, formatGBP(jointLeft)), ` is still in joint for ${jointOff.map((p) => p.name).join(", ")}.`),
+      h("p", null, h("span", { class: "num" }, formatGBP(jointLeft)), " is still in joint."),
+    sweptLine(),
+    leftoverOffer(),
     S.loadedAt > 0 && freshness(S.loadedAt),
     MOCK
       ? h("a", { class: "btn btn-big", href: location.href }, "Start the mock again")
@@ -693,12 +767,37 @@ function paydayDone() {
   );
 }
 
+/** Where this session's leftover went. */
+function sweptLine() {
+  const { swept } = S.filledThisSession;
+  return swept.length > 0 && h("p", null, sweptText(swept));
+}
+
+/** @param {{ name: string, amount: number }[]} swept */
+function sweptText(swept) {
+  const sum = swept.reduce((n, s) => n + s.amount, 0);
+  return `The ${formatGBP(sum)} left over in joint went into ${[...new Set(swept.map((s) => s.name))].join(" and ")}.`;
+}
+
+/** Joint's selected pots are full but it still holds money: say so, and offer to move it. */
+function leftoverOffer() {
+  const extra = S.dryRun ? null : leftoverPlan("joint");
+  const moving = Boolean(S.runs.joint?.running);
+  if (!extra) return null;
+  const failed = S.runs.joint?.results.find((r) => r.leftover && r.outcome === "failed");
+  return h("div", { class: "leftover-offer" },
+    failed && !moving && h("p", { class: "note warn" }, icon("alert"), h("span", null, `${failed.message}.`)),
+    h("button", { class: "btn-sm", "data-key": "sweep", disabled: busy() || S.refreshing, onclick: sweepNow },
+      moving ? "Moving…" : h("span", null, "Put the ", money(extra.amount), " left in joint into a pot")));
+}
+
 /** The close in words, for the status region. */
 function paydaySay() {
-  const { amount, pots } = S.filledThisSession;
+  const { amount, pots, swept } = S.filledThisSession;
   const off = (["personal", "joint"]).flatMap((k) => { const g = S.groups[/** @type {Kind} */ (k)]; return g ? switchedOff(g) : []; });
   return `Bills paid. ${formatGBP(amount)} into ${pots} pot${pots === 1 ? "" : "s"}.`
-    + (off.length ? ` Not filling: ${off.map((p) => p.name).join(", ")}.` : " Every bill pot is at its goal.");
+    + (off.length ? ` Not filling: ${off.map((p) => p.name).join(", ")}.` : " Every bill pot is at its goal.")
+    + (swept.length ? ` ${sweptText(swept)}` : "");
 }
 
 /** Every selected pot in both accounts is full and something went in this session. */
@@ -713,7 +812,7 @@ function paydayActive() {
  */
 async function finish(openMonzo = false) {
   session.del(RUNS_KEY);
-  S.filledThisSession = { amount: 0, pots: 0 };
+  S.filledThisSession = { amount: 0, pots: 0, swept: [] };
   S.paydayShown = false;
   S.paydayDismissed = false;
   counters.delete("payday");
@@ -749,7 +848,7 @@ function modeControl() {
  */
 function stuckPots(run, toFill) {
   if (!run || run.running || run.dryRun) return [];
-  const failed = run.results.filter((r) => r.outcome === "failed");
+  const failed = run.results.filter((r) => r.outcome === "failed" && !r.leftover);
   if (!failed.length || !toFill.length) return [];
   const ids = new Set(failed.map((r) => r.potId));
   return toFill.every((r) => ids.has(r.pot.id)) ? failed : [];
@@ -877,6 +976,8 @@ function groupView(kind, group, plan) {
     }
   }
 
+  if (kind === "joint" && total === 0 && !paydayActive()) body.push(leftoverOffer());
+
   if (off.length) {
     body.push(h("p", { class: "switched-off" },
       h("span", null, `Not filling: ${off.map((p) => S.left.has(p.id) && !S.off.has(p.id)
@@ -896,7 +997,9 @@ function groupView(kind, group, plan) {
   if (ready) jointJustReady = true;
 
   if (kind === "joint" && plan?.jointCovered && total > 0 && !stuck.length) {
-    body.push(h("p", { class: "note ok" }, icon("check"), h("span", null, "There's enough in joint for these pots.")));
+    const extra = leftoverPlan("joint");
+    body.push(h("p", { class: "note ok" }, icon("check"), h("span", null, "There's enough in joint for these pots.",
+      extra && [" The ", money(extra.amount), ` left over will go into ${extra.pot.name}.`])));
   }
 
   if (total > 0) {
@@ -938,6 +1041,26 @@ function groupView(kind, group, plan) {
     move,
     h("div", { class: "card summary" }, body),
     potList(kind, title, rows),
+    kind === "joint" && rows.length > 0 && sweepSetting(),
+  );
+}
+
+/** The switch for emptying joint once its pots are full. Remembered on this phone. */
+function sweepSetting() {
+  return h("div", { class: "card sweep-setting" },
+    h("div", null,
+      h("div", { class: "row-title", id: "sweep-label" }, "Empty joint after filling"),
+      h("div", { class: "row-sub" }, "Once its pots are full, anything left goes into one of them, picked at random."),
+    ),
+    h("button", {
+      class: "switch",
+      role: "switch",
+      "aria-checked": String(S.sweep),
+      "aria-labelledby": "sweep-label",
+      "data-key": "sweep-setting",
+      disabled: busy(),
+      onclick: () => { S.sweep = !S.sweep; local.set(SWEEP_KEY, S.sweep ? "1" : "0"); render("sweep-setting"); },
+    }),
   );
 }
 
@@ -995,7 +1118,7 @@ function moveCard(plan, jointBalance, jointTotal) {
         class: "btn-sm",
         "data-key": "simulate",
         disabled: S.refreshing || busy(),
-        onclick: () => { mock.simulateTransferToJoint(Math.min(plan.moveToJoint, S.groups.personal?.balance ?? 0)); load(); },
+        onclick: () => { mock.simulateTransferToJoint(plan.moveToJoint); load(); },
       }, icon("transfer", "icon icon-sm"), "Mock: make transfer"),
     ),
   );
@@ -1152,7 +1275,9 @@ function progressText(run) {
 
 /** @param {Run} run @returns {{ text: string, tone: "" | "ok" | "bad", problem?: string }} */
 function resultsHeadline(run) {
-  const filled = run.results.filter((r) => r.outcome === "filled" || r.outcome === "would_fill");
+  const filled = run.results.filter((r) => !r.leftover && (r.outcome === "filled" || r.outcome === "would_fill"));
+  const extra = run.results.filter((r) => r.leftover && (r.outcome === "filled" || r.outcome === "would_fill"));
+  const extraSum = formatGBP(extra.reduce((n, r) => n + r.amount, 0));
   const sum = filled.reduce((s, r) => s + r.amount, 0);
   const failed = run.results.filter((r) => r.outcome === "failed" && !S.excluded.has(r.potId)).length;
   const pots = (/** @type {number} */ n) => `${n} pot${n === 1 ? "" : "s"}`;
@@ -1163,19 +1288,22 @@ function resultsHeadline(run) {
     const locked = filled.filter((r) => r.code === "locked").length;
     const waiting = filled.filter((r) => r.message && r.code !== "locked").length;
     return {
-      text: `Practice: would put ${formatGBP(sum)} into ${pots(filled.length)}${waiting ? ", once the money is moved in" : ""}.`,
+      text: `Practice: would put ${formatGBP(sum)} into ${pots(filled.length)}${waiting ? ", once the money is moved in" : ""}.${extra.length ? ` The ${extraSum} left over would go into ${extra[0].name}.` : ""}`,
       tone: failed ? "bad" : "",
       problem: locked ? `${locked} locked in Monzo may be refused.` : undefined,
     };
   }
-  const done = filled.length ? `Filled ${pots(filled.length)}, ${formatGBP(sum)}.` : "Nothing new went in.";
+  const done = [
+    filled.length ? `Filled ${pots(filled.length)}, ${formatGBP(sum)}.` : "",
+    extra.length ? `${extraSum} left over went into ${[...new Set(extra.map((r) => r.name))].join(" and ")}.` : "",
+  ].filter(Boolean).join(" ") || "Nothing new went in.";
   const left = run.results.filter((r) => r.outcome === "failed" && S.excluded.has(r.potId));
   if (failed || run.stopped) {
-    return { text: done, tone: filled.length ? "ok" : "bad", problem: failed ? `${failed} didn't go through.` : "Stopped early." };
+    return { text: done, tone: filled.length || extra.length ? "ok" : "bad", problem: failed ? `${failed} didn't go through.` : "Stopped early." };
   }
   return {
     text: left.length ? `${done} ${left.map((r) => r.name).join(", ")} left for this month.` : done,
-    tone: filled.length ? "ok" : "",
+    tone: filled.length || extra.length ? "ok" : "",
   };
 }
 
@@ -1230,9 +1358,9 @@ const RESULT_ICON = { filled: "check", would_fill: "arrow", skipped: "dash", fai
 /** @param {Result} r @param {Kind} kind */
 function resultRow(r, kind) {
   // A row that has just settled (Waiting → filled, failed…) gets a small arrival.
-  const settled = changed(`res-${kind}-${r.potId}`, r.outcome) && r.outcome !== "not_attempted";
+  const settled = changed(`res-${kind}-${r.potId}${r.leftover ? "-leftover" : ""}`, r.outcome) && r.outcome !== "not_attempted";
   const label = {
-    filled: "",
+    filled: r.message,
     would_fill: r.message,
     skipped: r.message,
     failed: r.message,
@@ -1253,26 +1381,33 @@ function resultRow(r, kind) {
  * @param {{ name: string, amount: number }[]} items
  * @param {number} total
  * @param {Pot[]} off pots switched off that are still short
+ * @param {{ pot: Pot, amount: number } | null} [extra] joint's leftover and where it goes
  * @returns {Promise<boolean>}
  */
-function confirmFill(kind, items, total, off) {
+function confirmFill(kind, items, total, off, extra = null) {
   return new Promise((resolve) => {
     const from = kind === "personal" ? "your account" : "the joint account";
+    const all = total + (extra?.amount ?? 0);
     /** @param {boolean} v */
     const close = (v) => { dlg.close(); dlg.remove(); resolve(v); };
     const dlg = /** @type {HTMLDialogElement} */ (h("dialog", { "aria-labelledby": "sheet-title" },
       h("div", { class: "sheet" },
         h("div", { class: "grabber", "aria-hidden": "true" }),
-        h("h1", { id: "sheet-title" }, `Fill ${items.length} ${kind} pot${items.length === 1 ? "" : "s"}?`),
-        h("p", { class: "lede" }, "This moves ", money(total), ` of ${MOCK ? "mock" : "real"} money from ${from}. Each pot is checked again just before its money goes in.`),
+        h("h1", { id: "sheet-title" }, items.length
+          ? `Fill ${items.length} ${kind} pot${items.length === 1 ? "" : "s"}?`
+          : `Put what's left into ${extra?.pot.name}?`),
+        h("p", { class: "lede" }, "This moves ", money(all), ` of ${MOCK ? "mock" : "real"} money from ${from}. `,
+          items.length ? "Each pot is checked again just before its money goes in." : "",
+          items.length && extra ? " What's left over only moves once every pot is full." : ""),
         h("ul", { class: "sheet-list" },
-          items.map((i) => h("li", null, h("span", null, i.name), money(i.amount)))),
-        h("div", { class: "sheet-total" }, h("span", null, "Total"), money(total)),
+          items.map((i) => h("li", null, h("span", null, i.name), money(i.amount))),
+          extra && h("li", null, h("span", null, extra.pot.name, h("small", null, "Left over, picked at random")), money(extra.amount))),
+        h("div", { class: "sheet-total" }, h("span", null, "Total"), money(all)),
         lockedNote(S.groups[kind]),
         off.length > 0 && h("p", { class: "note warn" }, icon("alert"),
           h("span", null, `Not filling ${off.map((p) => p.name).join(", ")}: switched off.`)),
         h("div", { class: "sheet-actions" },
-          h("button", { class: "btn-primary btn-big", onclick: () => close(true) }, h("span", null, "Fill ", money(total))),
+          h("button", { class: "btn-primary btn-big", onclick: () => close(true) }, h("span", null, items.length ? "Fill " : "Move ", money(all))),
           h("button", { class: "btn-quiet", onclick: () => close(false) }, "Cancel"),
         ),
       ),
@@ -1298,7 +1433,7 @@ setInterval(() => { if (S.screen === "main" && !busy() && !document.querySelecto
 if (!MOCK) {
   const saved = loadRecord();
   if (saved) {
-    S.filledThisSession = { amount: saved.amount, pots: saved.pots };
+    S.filledThisSession = { amount: saved.amount, pots: saved.pots, swept: Array.isArray(saved.swept) ? saved.swept : [] };
     S.runs = { personal: saved.runs?.personal ?? null, joint: saved.runs?.joint ?? null };
   }
 }

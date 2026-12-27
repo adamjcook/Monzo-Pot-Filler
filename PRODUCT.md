@@ -35,7 +35,8 @@ It reads each pot's goal live from Monzo, so it never drifts from bill prices th
 
 - Shows pots with a goal, grouped into **Personal** and **Joint**. For each pot it shows the balance, the goal and the shortfall (goal − balance, never below 0). Each group shows its total shortfall and the account's available balance.
 - Pots without a goal, and deleted pots, are left out.
-- Full pots are never touched. **The app never withdraws money.**
+- Filling never touches a full pot. **The app never withdraws money.**
+- **Joint leftovers:** after a joint fill where every pot went in, whatever is left in the joint account goes into one of its pots, picked at random, so joint ends at £0.00. The amount and the pot are named on the confirm sheet, and never more than that amount moves. Locked and switched-off pots aren't picked, the pot may go over its goal, and a switch turns this off. The personal account is never emptied.
 - A switch on each pot excludes it. The choice is remembered on the device (localStorage). A pot can also be left out for this month only (e.g. a locked pot, or the pots the app suggests leaving when there isn't enough money); those come back on by themselves next month.
 - Every fill is confirmed first, showing the total and each pot's amount.
 - Deposits run one at a time:
@@ -70,7 +71,7 @@ It reads each pot's goal live from Monzo, so it never drifts from bill prices th
 ## Product Principles
 
 1. **Certainty over speed.** It moves real money. Every amount is exact, every run can be repeated safely, and the end state must say plainly what happened and what, if anything, is left.
-2. **Only ever adds.** It never withdraws or touches a full pot, and makes that visible.
+2. **Only ever adds.** It never withdraws, and makes that visible. The only money that can take a pot over its goal is the joint leftover, which is confirmed first.
 3. **Payday in a couple of minutes.** It's one short ritual from opening to "all pots full", including the one hop to the Monzo app for the joint transfer.
 4. **Nothing kept that can move money.** No stored tokens between paydays; signing in once a month is the accepted cost.
 5. **Goals are the source of truth.** The app follows Monzo's pot goals and never keeps its own copy of bill amounts.

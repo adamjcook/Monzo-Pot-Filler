@@ -17,7 +17,7 @@
  * }} Api
  * @typedef {"filled" | "would_fill" | "skipped" | "failed" | "not_attempted"} Outcome
  * @typedef {{ potId: string, name: string, outcome: Outcome, amount: number,
- *   before?: number, after?: number, message: string, code?: string }} Result
+ *   before?: number, after?: number, message: string, code?: string, leftover?: boolean }} Result
  */
 
 export class ApiError extends Error {
@@ -225,6 +225,54 @@ export async function fillPots({ api, accountId, pots, dryRun, day = today(), on
     }
   }
   return { results, stoppedBy };
+}
+
+/**
+ * After every selected pot is full, put what is left in the account into one pot, so
+ * the account ends at £0.00. Reads the balance and the pot fresh, and never moves more
+ * than `upTo` (the amount the owner confirmed): if more has arrived since, it stays put.
+ * In practice it reports what it would move and moves nothing.
+ *
+ * @param {{
+ *   api: Api,
+ *   accountId: string,
+ *   potId: string,
+ *   name?: string,
+ *   upTo: number,
+ *   dryRun: boolean,
+ *   day?: string,
+ * }} opts
+ * @returns {Promise<{ result: Result | null, error: unknown }>} result is null when nothing is left
+ */
+export async function sweepLeftover({ api, accountId, potId, name = "", upTo, dryRun, day = today() }) {
+  /** @type {Result} */
+  const r = { potId, name, outcome: "not_attempted", amount: 0, message: "Left over", leftover: true };
+  try {
+    const left = dryRun ? upTo : Math.min(upTo, (await api.balance(accountId)).balance);
+    if (left <= 0) return { result: null, error: null };
+    const fresh = (await api.pots(accountId)).find((p) => p.id === potId);
+    if (!fresh || fresh.deleted) {
+      return { result: { ...r, outcome: "skipped", message: "Leftover not moved: this pot no longer exists" }, error: null };
+    }
+    r.name = fresh.name;
+    r.before = fresh.balance;
+    r.amount = left;
+    if (dryRun) return { result: { ...r, outcome: "would_fill", after: fresh.balance + left }, error: null };
+    const id = await dedupeId(fresh.id, fresh.balance, left, `${day}:leftover`);
+    const updated = await api.deposit(fresh.id, accountId, left, id);
+    const after = updated && typeof updated.balance === "number" ? updated.balance : fresh.balance + left;
+    return { result: { ...r, outcome: "filled", after }, error: null };
+  } catch (err) {
+    return {
+      result: { ...r, outcome: "failed", message: `Leftover not moved: ${describeError(err)}`, code: err instanceof ApiError ? err.code : undefined },
+      error: err,
+    };
+  }
+}
+
+/** One pot at random, for the leftover. @template T @param {T[]} pots @param {() => number} [rand] */
+export function pickRandom(pots, rand = Math.random) {
+  return pots.length ? pots[Math.floor(rand() * pots.length) % pots.length] : null;
 }
 
 /**

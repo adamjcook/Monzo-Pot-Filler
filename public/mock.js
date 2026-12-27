@@ -57,7 +57,7 @@ function seed(personalBalance) {
 
 /**
  * @param {{ short?: boolean }} [opts] short: the personal account can't cover its pots and the joint transfer
- * @returns {Api & { simulateTransferToJoint(amount: number): void }}
+ * @returns {Api & { simulateTransferToJoint(needed: number): void }}
  */
 export function mockApi(opts = {}) {
   const db = seed(opts.short ? 150_000 : 245_000);
@@ -100,7 +100,9 @@ export function mockApi(opts = {}) {
     async logout() {
       return {};
     },
-    simulateTransferToJoint(amount) {
+    simulateTransferToJoint(needed) {
+      // Rounded up to the next £5, as people do, so there's a little left over to deal with.
+      const amount = Math.min(Math.ceil(needed / 500) * 500, db.balances.acc_mock_personal);
       db.balances.acc_mock_personal -= amount;
       db.balances.acc_mock_joint += amount;
     },
